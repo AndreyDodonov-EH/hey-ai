@@ -6,8 +6,9 @@
 # Source this file from your .bashrc:
 #   source ~/ai-shell.bash
 #
-# Prerequisites:
-#   claude (Claude Code CLI)
+# Prerequisites: at least one of:
+#   - claude (Claude Code CLI)
+#   - copilot (GitHub Copilot CLI) for AI suggestions
 #
 # Features:
 #   1. `ai "prompt"`       — explicit natural language → command translation
@@ -451,6 +452,21 @@ _ai_install_prompt_hook() {
   esac
 }
 
+_ai_print_modes() {
+  local out="${1:-2}"  # default to stderr
+  echo -e "${_ai_c_bold}Modes:${_ai_c_reset}" >&"$out"
+  echo -e "  ${_ai_c_cyan}ai \"my prompt\"${_ai_c_reset}       transform prompt into a shell command" >&"$out"
+  echo -e "  ${_ai_c_cyan}my prompt${AI_SHELL_KEYBIND}${_ai_c_reset}        directly treat current input as prompt asking for a shell command" >&"$out"
+  echo -e "  ${_ai_c_cyan}my prompt${_ai_c_reset}            if the command is not a valid shell command, directly treat it as prompt (togglable with ai --toggle-cnf)" >&"$out"
+  echo -e "  ${_ai_c_cyan}ai --help${_ai_c_reset}            show commands, options, and configuration" >&"$out"
+}
+
+_ai_print_startup_banner() {
+  local provider="$1"
+  echo -e "${_ai_c_green}loaded${_ai_c_reset} [${provider}]" >&2
+  _ai_print_modes 2
+}
+
 _ai_compose_follow_up_request() {
   local previous_request="$1"
   local previous_response="$2"
@@ -484,7 +500,9 @@ ai() {
     --help|-h)
       echo -e "${_ai_c_bold}ai-shell${_ai_c_reset} — AI-powered shell assistant"
       echo ""
-      echo -e "${_ai_c_bold}Usage:${_ai_c_reset}"
+      _ai_print_modes 1
+      echo ""
+      echo -e "${_ai_c_bold}Commands:${_ai_c_reset}"
       echo "  ai \"description\"     Translate natural language to a bash command"
       echo "  ai --toggle          Enable/disable ai-shell"
       echo "  ai --toggle-cnf      Enable/disable command_not_found hook"
@@ -493,15 +511,13 @@ ai() {
       echo "  ai --status          Show config"
       echo "  ai --help            This help"
       echo ""
-      echo -e "${_ai_c_bold}Keybindings:${_ai_c_reset}"
-      echo "  ${AI_SHELL_KEYBIND}              Transform current input line (Ctrl+K by default)"
-      echo ""
       echo -e "${_ai_c_bold}Environment:${_ai_c_reset}"
       echo "  AI_SHELL_PROVIDER         Provider: auto, claude, or copilot (current: $AI_SHELL_PROVIDER)"
       echo "  AI_SHELL_AUTO_RUN         Skip confirmation (default: false)"
       echo "  AI_SHELL_HISTORY_LINES    Context lines (default: $AI_SHELL_HISTORY_LINES)"
       echo "  AI_SHELL_CNF_ENABLED      Enable command_not_found suggestions (default: true)"
       echo "  AI_SHELL_SPINNER          Show spinner while waiting (default: true)"
+      echo "  AI_SHELL_KEYBIND          Inline transform key (current: $AI_SHELL_KEYBIND)"
       echo "  Supported providers:      $(_ai_provider_list)"
       return 0
       ;;
@@ -919,8 +935,8 @@ _ai_install_prompt_hook
 
 if [[ $- == *i* ]] && [[ "$AI_SHELL_ENABLED" == "true" ]]; then
   if _ai_shell_check 2>/dev/null; then
-    _ai_log "${_ai_c_green}loaded${_ai_c_reset} [$(_ai_resolve_provider 2>/dev/null)] — ${_ai_c_dim}ai \"prompt\" | ${AI_SHELL_KEYBIND} to transform | ai --help${_ai_c_reset}"
+    _ai_print_startup_banner "$(_ai_resolve_provider 2>/dev/null)"
   else
-    _ai_log "${_ai_c_yellow}loaded with warnings${_ai_c_reset} — no supported provider available; run ${_ai_c_dim}ai --status${_ai_c_reset} to check"
+    _ai_log "${_ai_c_yellow}loaded with warnings${_ai_c_reset} — no AI provider; run ${_ai_c_dim}ai --status${_ai_c_reset}"
   fi
 fi
