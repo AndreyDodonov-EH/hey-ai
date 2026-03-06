@@ -20,7 +20,7 @@
 #   AI_SHELL_AUTO_RUN       — auto-run suggested commands without confirm (default: false)
 #   AI_SHELL_ENABLED        — master switch (default: true)
 #   AI_SHELL_CNF_ENABLED    — command_not_found hook (default: true)
-#   AI_SHELL_KEYBIND        — keybinding for inline transform (default: \Ctrl-k)
+#   AI_SHELL_KEYBIND        — keybinding for inline transform (default: \C-k)
 #   AI_SHELL_SPINNER        — show spinner while waiting (default: true)
 #
 # ============================================================================
@@ -32,7 +32,7 @@ AI_SHELL_HISTORY_LINES="${AI_SHELL_HISTORY_LINES:-30}"
 AI_SHELL_AUTO_RUN="${AI_SHELL_AUTO_RUN:-false}"
 AI_SHELL_ENABLED="${AI_SHELL_ENABLED:-true}"
 AI_SHELL_CNF_ENABLED="${AI_SHELL_CNF_ENABLED:-true}"
-AI_SHELL_KEYBIND="${AI_SHELL_KEYBIND:-\Ctrl-k}"
+AI_SHELL_KEYBIND="${AI_SHELL_KEYBIND:-\C-k}"
 AI_SHELL_SPINNER="${AI_SHELL_SPINNER:-true}"
 
 # --- Color / formatting helpers --------------------------------------------
@@ -137,26 +137,50 @@ _ai_shell_check() {
 # --- Spinner ---------------------------------------------------------------
 
 _ai_spinner_pid=""
+_ai_restore_monitor=""
 
 _ai_spinner_start() {
   [[ "$AI_SHELL_SPINNER" != "true" ]] && return
+
+  # Disable monitor mode to suppress [1] PID job notifications
+  _ai_restore_monitor=""
+  if [[ $- == *m* ]]; then
+    _ai_restore_monitor=1
+    set +m
+  fi
+
+  local spinner_err_fd
+  exec {spinner_err_fd}>&2
+
   local frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
-  (
-    local i=0
-    while true; do
-      printf "\r${_ai_c_cyan}%s${_ai_c_reset} ${_ai_c_dim}thinking...${_ai_c_reset}" "${frames[$((i % ${#frames[@]}))]}" >&2
-      ((i++))
-      sleep 0.1
-    done
-  ) &
-  _ai_spinner_pid=$!
-  disown "$_ai_spinner_pid" 2>/dev/null
+  {
+    (
+      local i=0
+      while true; do
+        printf "\r${_ai_c_cyan}%s${_ai_c_reset} ${_ai_c_dim}thinking...${_ai_c_reset}" "${frames[$((i % ${#frames[@]}))]}" >&${spinner_err_fd}
+        ((i++))
+        sleep 0.1
+      done
+    ) &
+    _ai_spinner_pid=$!
+    disown "$_ai_spinner_pid" 2>/dev/null
+  } 2>/dev/null
+  exec {spinner_err_fd}>&-
 }
 
 _ai_spinner_stop() {
-  [[ -n "$_ai_spinner_pid" ]] && kill "$_ai_spinner_pid" 2>/dev/null
-  _ai_spinner_pid=""
+  if [[ -n "$_ai_spinner_pid" ]]; then
+    kill "$_ai_spinner_pid" 2>/dev/null
+    wait "$_ai_spinner_pid" 2>/dev/null
+    _ai_spinner_pid=""
+  fi
   printf "\r\033[K" >&2
+
+  # Restore monitor mode
+  if [[ -n "$_ai_restore_monitor" ]]; then
+    _ai_restore_monitor=""
+    set -m
+  fi
 }
 
 # --- Core AI call -----------------------------------------------------------
@@ -238,6 +262,49 @@ _ai_call_copilot() {
   fi
 
   echo "$result"
+}
+
+# --- Interruptible AI call --------------------------------------------------
+
+# _ai_call_bg <system_prompt> <user_message>
+# Runs _ai_call in background so Ctrl+C cleanly interrupts via `wait`.
+# Sets global _ai_bg_result on success. Returns 130 on SIGINT.
+_ai_bg_result=""
+
+_ai_call_bg() {
+  local system_prompt="$1"
+  local user_message="$2"
+  _ai_bg_result=""
+
+  # Fail fast with a visible error before spawning background job
+  _ai_shell_check || return 1
+
+  local tmpfile
+  tmpfile=$(mktemp) || return 1
+
+  # Monitor mode is already disabled by _ai_spinner_start, so the
+  # background job stays in our process group and Ctrl+C reaches it.
+
+  local bg_pid
+  {
+    _ai_call "$system_prompt" "$user_message" > "$tmpfile" 2>/dev/null &
+    bg_pid=$!
+  } 2>/dev/null
+
+  # wait(1) is interruptible by trapped signals; $() command substitution is not.
+  # shellcheck disable=SC2064
+  trap "kill $bg_pid 2>/dev/null; wait $bg_pid 2>/dev/null; _ai_spinner_stop; rm -f $tmpfile; trap - INT; return 130" INT
+
+  wait "$bg_pid" 2>/dev/null
+  local rc=$?
+
+  trap - INT
+
+  if [[ $rc -eq 0 ]]; then
+    _ai_bg_result=$(<"$tmpfile")
+  fi
+  rm -f "$tmpfile"
+  return $rc
 }
 
 # --- Get shell context ------------------------------------------------------
@@ -464,15 +531,21 @@ ai() {
     system_prompt=$(_ai_system_prompt_translate)
 
     _ai_spinner_start
-    local suggestion
-    suggestion=$(_ai_call "$system_prompt" "$prompt")
+    _ai_call_bg "$system_prompt" "$prompt"
     local rc=$?
     _ai_spinner_stop
 
-    if [[ $rc -ne 0 ]] || [[ -z "$suggestion" ]]; then
+    if [[ $rc -eq 130 ]]; then
+      echo >&2
+      _ai_log "Interrupted."
+      return 130
+    fi
+    if [[ $rc -ne 0 ]] || [[ -z "$_ai_bg_result" ]]; then
       _ai_err "Failed to get suggestion"
       return 1
     fi
+
+    local suggestion="$_ai_bg_result"
 
     # Strip markdown fencing if the model wraps it
     suggestion=$(echo "$suggestion" | _ai_strip_fencing)
@@ -485,7 +558,7 @@ ai() {
       echo ""
       echo -e "  ${_ai_c_yellow}[f]ollow-up${_ai_c_reset}  ${_ai_c_dim}[c]ancel${_ai_c_reset}"
       local text_reply
-      read -n 1 -s text_reply
+      read -n 1 -s text_reply || { echo >&2; return 130; }
       echo ""
 
       case "$text_reply" in
@@ -520,7 +593,7 @@ ai() {
     echo ""
     echo -e "  ${_ai_c_green}[r]un${_ai_c_reset}  ${_ai_c_yellow}[e]dit${_ai_c_reset}  ${_ai_c_cyan}[f]ollow-up${_ai_c_reset}  ${_ai_c_dim}[c]ancel${_ai_c_reset}"
     local reply
-    read -n 1 -s reply
+    read -n 1 -s reply || { echo >&2; return 130; }
     echo ""
 
     case "$reply" in
@@ -566,25 +639,33 @@ _ai_keybind_transform() {
   local system_prompt
   system_prompt=$(_ai_system_prompt_translate)
 
-  echo -ne "\n${_ai_c_cyan}⠋${_ai_c_reset} ${_ai_c_dim}thinking...${_ai_c_reset}" >&2
+  # Move to a new line so the spinner doesn't overwrite the prompt
+  echo >&2
+  _ai_spinner_start
+  _ai_call_bg "$system_prompt" "$current_line"
+  local rc=$?
+  _ai_spinner_stop
+  # Erase the spinner line and move back up to the prompt line
+  printf '\033[A\033[2K\r' >&2
 
-  local suggestion
-  suggestion=$(_ai_call "$system_prompt" "$current_line")
+  if [[ $rc -ne 0 ]] || [[ -z "$_ai_bg_result" ]]; then
+    return
+  fi
 
-  # Clear the "thinking" line
-  echo -ne "\r\033[K\033[A" >&2
+  local suggestion="$_ai_bg_result"
+  suggestion=$(printf '%s\n' "$suggestion" | _ai_strip_fencing)
+  # Trim leading/trailing blank lines
+  suggestion=$(printf '%s' "$suggestion" | sed '/./,$!d' | sed -e :a -e '/^[[:space:]]*$/{$d;N;ba' -e '}')
 
-  if [[ -n "$suggestion" ]]; then
-    suggestion=$(echo "$suggestion" | _ai_strip_fencing)
-    local suggestion_kind
-    suggestion_kind=$(_ai_response_kind "$suggestion")
+  local suggestion_kind
+  suggestion_kind=$(_ai_response_kind "$suggestion")
 
-    if [[ "$suggestion_kind" == "command" ]]; then
-      READLINE_LINE="$suggestion"
-      READLINE_POINT=${#suggestion}
-    elif [[ "$suggestion_kind" == "text" ]]; then
-      echo -e "${_ai_c_cyan}${suggestion}${_ai_c_reset}" >&2
-    fi
+  if [[ "$suggestion_kind" == "command" ]]; then
+    READLINE_LINE="$suggestion"
+    READLINE_POINT=${#suggestion}
+  elif [[ "$suggestion_kind" == "text" ]]; then
+    echo >&2
+    echo -e "${_ai_c_cyan}${suggestion}${_ai_c_reset}" >&2
   fi
 }
 
@@ -600,7 +681,7 @@ if declare -f command_not_found_handle &>/dev/null; then
   eval "_ai_original_cnf_handle() $(declare -f command_not_found_handle | tail -n +2)"
 fi
 
-command_not_found_handle() {
+_ai_command_not_found_impl() {
   local cmd="$1"
   shift
   local full_input="$cmd $*"
@@ -630,14 +711,15 @@ command_not_found_handle() {
 
   while true; do
     _ai_spinner_start
-    local suggestion
-    suggestion=$(_ai_call "$system_prompt" "$prompt")
+    _ai_call_bg "$system_prompt" "$prompt"
     local rc=$?
     _ai_spinner_stop
 
-    if [[ $rc -ne 0 ]] || [[ -z "$suggestion" ]]; then
+    if [[ $rc -ne 0 ]] || [[ -z "$_ai_bg_result" ]]; then
       return 127
     fi
+
+    local suggestion="$_ai_bg_result"
 
     # Strip markdown fencing
     suggestion=$(echo "$suggestion" | _ai_strip_fencing)
@@ -655,7 +737,7 @@ command_not_found_handle() {
       echo -e "${_ai_c_cyan}${suggestion}${_ai_c_reset}" >&2
       echo -e "  ${_ai_c_cyan}[f]ollow-up${_ai_c_reset}  ${_ai_c_dim}[c]ancel${_ai_c_reset}" >&2
       local text_reply
-      read -n 1 -s text_reply
+      read -n 1 -s text_reply || { echo >&2; return 127; }
       echo "" >&2
 
       case "$text_reply" in
@@ -683,7 +765,7 @@ command_not_found_handle() {
 
     echo -e "  ${_ai_c_green}[r]un${_ai_c_reset}  ${_ai_c_yellow}[e]dit${_ai_c_reset}  ${_ai_c_cyan}[f]ollow-up${_ai_c_reset}  ${_ai_c_dim}[c]ancel${_ai_c_reset}" >&2
     local reply
-    read -n 1 -s reply
+    read -n 1 -s reply || { echo >&2; return 127; }
     echo "" >&2
 
     case "$reply" in
@@ -712,6 +794,23 @@ command_not_found_handle() {
         ;;
     esac
   done
+}
+
+command_not_found_handle() {
+  local restore_monitor=""
+  if [[ $- == *m* ]]; then
+    restore_monitor=1
+    set +m
+  fi
+
+  _ai_command_not_found_impl "$@"
+  local rc=$?
+
+  if [[ -n "$restore_monitor" ]]; then
+    set -m
+  fi
+
+  return $rc
 }
 
 # --- Init message -----------------------------------------------------------
