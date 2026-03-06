@@ -409,6 +409,48 @@ _ai_read_follow_up() {
   printf '%s' "$follow_up"
 }
 
+_ai_history_add() {
+  local entry="$1"
+  [[ -z "$entry" ]] && return 0
+
+  history -s "$entry" 2>/dev/null || return 0
+  history -a 2>/dev/null || true
+}
+
+_ai_history_sync() {
+  history -n 2>/dev/null || true
+}
+
+_ai_prompt_command() {
+  _ai_history_sync
+}
+
+_ai_install_prompt_hook() {
+  [[ $- != *i* ]] && return
+
+  local prompt_decl
+  prompt_decl=$(declare -p PROMPT_COMMAND 2>/dev/null || true)
+
+  if [[ "$prompt_decl" == declare\ -a* ]]; then
+    local existing
+    for existing in "${PROMPT_COMMAND[@]}"; do
+      [[ "$existing" == "_ai_prompt_command" ]] && return
+    done
+    PROMPT_COMMAND=("_ai_prompt_command" "${PROMPT_COMMAND[@]}")
+    return
+  fi
+
+  case ";${PROMPT_COMMAND};" in
+    *";_ai_prompt_command;"*) ;;
+    ";;")
+      PROMPT_COMMAND="_ai_prompt_command"
+      ;;
+    *)
+      PROMPT_COMMAND="_ai_prompt_command;$PROMPT_COMMAND"
+      ;;
+  esac
+}
+
 _ai_compose_follow_up_request() {
   local previous_request="$1"
   local previous_response="$2"
@@ -584,7 +626,7 @@ ai() {
     echo -e "${_ai_c_cyan}❯${_ai_c_reset} ${_ai_c_bold}${suggestion}${_ai_c_reset}"
 
     if [[ "$AI_SHELL_AUTO_RUN" == "true" ]]; then
-      history -s "$suggestion"
+      _ai_history_add "$suggestion"
       eval "$suggestion"
       return $?
     fi
@@ -598,14 +640,14 @@ ai() {
 
     case "$reply" in
       r|R|y|Y)
-        history -s "$suggestion"
+        _ai_history_add "$suggestion"
         eval "$suggestion"
         return $?
         ;;
       e|E)
         read -e -i "$suggestion" -p "$ " edited_cmd
         if [[ -n "$edited_cmd" ]]; then
-          history -s "$edited_cmd"
+          _ai_history_add "$edited_cmd"
           eval "$edited_cmd"
         fi
         return $?
@@ -758,7 +800,7 @@ _ai_command_not_found_impl() {
     echo -e "${_ai_c_cyan}💡 Did you mean:${_ai_c_reset} ${_ai_c_bold}${suggestion}${_ai_c_reset}" >&2
 
     if [[ "$AI_SHELL_AUTO_RUN" == "true" ]]; then
-      history -s "$suggestion"
+      _ai_history_add "$suggestion"
       eval "$suggestion"
       return $?
     fi
@@ -770,14 +812,14 @@ _ai_command_not_found_impl() {
 
     case "$reply" in
       r|R|y|Y)
-        history -s "$suggestion"
+        _ai_history_add "$suggestion"
         eval "$suggestion"
         return $?
         ;;
       e|E)
         read -e -i "$suggestion" -p "$ " edited_cmd
         if [[ -n "$edited_cmd" ]]; then
-          history -s "$edited_cmd"
+          _ai_history_add "$edited_cmd"
           eval "$edited_cmd"
         fi
         return $?
@@ -814,6 +856,8 @@ command_not_found_handle() {
 }
 
 # --- Init message -----------------------------------------------------------
+
+_ai_install_prompt_hook
 
 if [[ $- == *i* ]] && [[ "$AI_SHELL_ENABLED" == "true" ]]; then
   if _ai_shell_check 2>/dev/null; then
