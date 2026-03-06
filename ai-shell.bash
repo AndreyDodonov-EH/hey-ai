@@ -676,21 +676,38 @@ _ai_keybind_transform() {
   [[ "$AI_SHELL_ENABLED" != "true" ]] && return
 
   local current_line="$READLINE_LINE"
+  local current_point="$READLINE_POINT"
+  local restore_monitor=""
   [[ -z "$current_line" ]] && return
 
   local system_prompt
   system_prompt=$(_ai_system_prompt_translate)
+  local rendered_prompt="${PS1@P}"
 
-  # Move to a new line so the spinner doesn't overwrite the prompt
+  # Print a copy of the prompt+input before waiting so it never feels lost
   echo >&2
+  printf '\r\033[K%s%s\n' "$rendered_prompt" "$current_line" >&2
+
+  if [[ $- == *m* ]]; then
+    restore_monitor=1
+    set +m
+  fi
+
   _ai_spinner_start
   _ai_call_bg "$system_prompt" "$current_line"
   local rc=$?
   _ai_spinner_stop
-  # Erase the spinner line and move back up to the prompt line
-  printf '\033[A\033[2K\r' >&2
+
+  if [[ -n "$restore_monitor" ]]; then
+    set -m
+  fi
+
+  # Clear spinner line and return to the printed prompt/input line
+  printf '\r\033[K\033[A\r' >&2
 
   if [[ $rc -ne 0 ]] || [[ -z "$_ai_bg_result" ]]; then
+    READLINE_LINE="$current_line"
+    READLINE_POINT=$current_point
     return
   fi
 
@@ -708,6 +725,8 @@ _ai_keybind_transform() {
   elif [[ "$suggestion_kind" == "text" ]]; then
     echo >&2
     echo -e "${_ai_c_cyan}${suggestion}${_ai_c_reset}" >&2
+    READLINE_LINE="$current_line"
+    READLINE_POINT=$current_point
   fi
 }
 
@@ -718,10 +737,42 @@ fi
 
 # --- Feature 3: command_not_found handler -----------------------------------
 
-# Save any existing handler so we can chain
+# Save any existing handler so we can chain with e.g. thefuck
 if declare -f command_not_found_handle &>/dev/null; then
   eval "_ai_original_cnf_handle() $(declare -f command_not_found_handle | tail -n +2)"
 fi
+
+_ai_chain_original_cnf_handle() {
+  local cmd="$1"
+  shift
+
+  if declare -f _ai_original_cnf_handle &>/dev/null; then
+    local output
+    local rc
+    output=$(_ai_original_cnf_handle "$cmd" "$@" 2>&1)
+    rc=$?
+
+    if [[ -n "$output" ]]; then
+      local first_line="$output"
+      local remainder=""
+      if [[ "$output" == *$'\n'* ]]; then
+        first_line=${output%%$'\n'*}
+        remainder=${output#*$'\n'}
+      fi
+
+      if [[ "$first_line" != "bash: $cmd: command not found" ]]; then
+        printf '%s\n' "$output" >&2
+      elif [[ -n "$remainder" ]]; then
+        printf '%s\n' "$remainder" >&2
+      fi
+    fi
+
+    return $rc
+  fi
+
+  echo "bash: $cmd: command not found" >&2
+  return 127
+}
 
 _ai_command_not_found_impl() {
   local cmd="$1"
@@ -730,12 +781,8 @@ _ai_command_not_found_impl() {
 
   # If our hook is disabled, fall through
   if [[ "$AI_SHELL_ENABLED" != "true" ]] || [[ "$AI_SHELL_CNF_ENABLED" != "true" ]]; then
-    if declare -f _ai_original_cnf_handle &>/dev/null; then
-      _ai_original_cnf_handle "$cmd" "$@"
-    else
-      echo "bash: $cmd: command not found" >&2
-    fi
-    return 127
+    _ai_chain_original_cnf_handle "$cmd" "$@"
+    return $?
   fi
 
   # Print the normal "not found" message
@@ -743,7 +790,8 @@ _ai_command_not_found_impl() {
 
   # Skip very short input or paths
   if [[ ${#cmd} -le 1 ]] || [[ "$cmd" == /* ]] || [[ "$cmd" == ./* ]]; then
-    return 127
+    _ai_chain_original_cnf_handle "$cmd" "$@"
+    return $?
   fi
 
   local system_prompt
@@ -758,7 +806,8 @@ _ai_command_not_found_impl() {
     _ai_spinner_stop
 
     if [[ $rc -ne 0 ]] || [[ -z "$_ai_bg_result" ]]; then
-      return 127
+      _ai_chain_original_cnf_handle "$cmd" "$@"
+      return $?
     fi
 
     local suggestion="$_ai_bg_result"
@@ -772,7 +821,8 @@ _ai_command_not_found_impl() {
     # If the suggestion is a comment, show and return
     if [[ "$suggestion" == \#* ]]; then
       echo -e "${_ai_c_yellow}${suggestion}${_ai_c_reset}" >&2
-      return 127
+      _ai_chain_original_cnf_handle "$cmd" "$@"
+      return $?
     fi
 
     if [[ "$suggestion_kind" == "text" ]]; then
@@ -784,13 +834,17 @@ _ai_command_not_found_impl() {
 
       case "$text_reply" in
         c|C)
-          return 127
+          _ai_chain_original_cnf_handle "$cmd" "$@"
+          return $?
           ;;
         *)
           local follow_up
           follow_up=$(_ai_read_follow_up)
           echo "" >&2
-          [[ -z "$follow_up" ]] && return 127
+          if [[ -z "$follow_up" ]]; then
+            _ai_chain_original_cnf_handle "$cmd" "$@"
+            return $?
+          fi
           prompt=$(_ai_compose_follow_up_request "$prompt" "$suggestion" "$follow_up")
           continue
           ;;
@@ -825,13 +879,17 @@ _ai_command_not_found_impl() {
         return $?
         ;;
       c|C)
-        return 127
+          _ai_chain_original_cnf_handle "$cmd" "$@"
+          return $?
         ;;
       *)
         local follow_up
         follow_up=$(_ai_read_follow_up)
         echo "" >&2
-        [[ -z "$follow_up" ]] && return 127
+          if [[ -z "$follow_up" ]]; then
+            _ai_chain_original_cnf_handle "$cmd" "$@"
+            return $?
+          fi
         prompt=$(_ai_compose_follow_up_request "$prompt" "$suggestion" "$follow_up")
         ;;
     esac
