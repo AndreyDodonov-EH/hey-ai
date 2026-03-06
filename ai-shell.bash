@@ -23,6 +23,7 @@
 #   AI_SHELL_CNF_ENABLED    — command_not_found hook (default: true)
 #   AI_SHELL_KEYBIND        — keybinding for inline transform (default: \C-k)
 #   AI_SHELL_SPINNER        — show spinner while waiting (default: true)
+#   AI_SHELL_FAST           — use faster backbone: haiku + low effort (Claude only) (default: false)
 #
 # ============================================================================
 
@@ -35,6 +36,7 @@ AI_SHELL_ENABLED="${AI_SHELL_ENABLED:-true}"
 AI_SHELL_CNF_ENABLED="${AI_SHELL_CNF_ENABLED:-true}"
 AI_SHELL_KEYBIND="${AI_SHELL_KEYBIND:-\C-k}"
 AI_SHELL_SPINNER="${AI_SHELL_SPINNER:-true}"
+AI_SHELL_FAST="${AI_SHELL_FAST:-false}"
 
 # --- Color / formatting helpers --------------------------------------------
 
@@ -219,10 +221,15 @@ _ai_call_claude_code() {
 
   local result
   local rc
+  local extra_args=()
+  if [[ "$AI_SHELL_FAST" == "true" ]]; then
+    extra_args=(--model haiku --effort low)
+  fi
   result=$(claude -p "$user_message" \
     --system-prompt "$system_prompt" \
     --output-format text \
     --max-turns 1 \
+    "${extra_args[@]}" \
     2>&1)
   rc=$?
 
@@ -490,9 +497,10 @@ ai() {
   if [[ $# -eq 0 ]]; then
     echo -e "${_ai_c_bold}Usage:${_ai_c_reset} ai \"your request in natural language\""
     echo -e "       ai --help     Show help"
-    echo -e "       ai --toggle   Toggle ai-shell on/off"
-    echo -e "       ai --provider Show/set provider"
-    echo -e "       ai --status   Show current configuration"
+    echo -e "       ai --toggle      Toggle ai-shell on/off"
+    echo -e "       ai --toggle-fast Toggle fast backbone (Claude: haiku + low effort)"
+    echo -e "       ai --provider    Show/set provider"
+    echo -e "       ai --status      Show current configuration"
     return 0
   fi
 
@@ -506,6 +514,7 @@ ai() {
       echo "  ai \"description\"     Translate natural language to a bash command"
       echo "  ai --toggle          Enable/disable ai-shell"
       echo "  ai --toggle-cnf      Enable/disable command_not_found hook"
+      echo "  ai --toggle-fast     Enable/disable fast backbone (Claude: haiku + low effort)"
       echo "  ai --provider        Show current and supported providers"
       echo "  ai --provider NAME   Set provider for this shell"
       echo "  ai --status          Show config"
@@ -517,6 +526,7 @@ ai() {
       echo "  AI_SHELL_HISTORY_LINES    Context lines (default: $AI_SHELL_HISTORY_LINES)"
       echo "  AI_SHELL_CNF_ENABLED      Enable command_not_found suggestions (default: true)"
       echo "  AI_SHELL_SPINNER          Show spinner while waiting (default: true)"
+      echo "  AI_SHELL_FAST             Faster backbone: haiku + low effort, Claude only (current: $AI_SHELL_FAST)"
       echo "  AI_SHELL_KEYBIND          Inline transform key (current: $AI_SHELL_KEYBIND)"
       echo "  Supported providers:      $(_ai_provider_list)"
       return 0
@@ -538,6 +548,16 @@ ai() {
       else
         AI_SHELL_CNF_ENABLED="true"
         _ai_log "command_not_found hook ${_ai_c_green}enabled${_ai_c_reset}"
+      fi
+      return 0
+      ;;
+    --toggle-fast)
+      if [[ "$AI_SHELL_FAST" == "true" ]]; then
+        AI_SHELL_FAST="false"
+        _ai_log "fast backbone ${_ai_c_red}off${_ai_c_reset} (default model/effort)"
+      else
+        AI_SHELL_FAST="true"
+        _ai_log "fast backbone ${_ai_c_green}on${_ai_c_reset} (haiku + low effort, Claude only)"
       fi
       return 0
       ;;
@@ -571,6 +591,7 @@ ai() {
       echo -e "  Resolved:      ${resolved_provider}"
       echo -e "  History lines: ${AI_SHELL_HISTORY_LINES}"
       echo -e "  Auto-run:      ${AI_SHELL_AUTO_RUN}"
+      echo -e "  Fast:          ${AI_SHELL_FAST}"
       echo -e "  Spinner:       ${AI_SHELL_SPINNER}"
       echo -e "  Keybinding:    ${AI_SHELL_KEYBIND}"
       echo -e "  Claude Code:   $(command -v claude 2>/dev/null || echo 'not found')"
